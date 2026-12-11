@@ -34,6 +34,7 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.lang.reflect.Proxy;
+import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
@@ -194,7 +195,9 @@ class TickScopeLifecycleTest {
 
     @Test
     void aFailedEnableDisablesThePluginAndALaterEnableStartsCleanly() throws Exception {
-        try (ServerSocket occupied = new ServerSocket(port)) {
+        // Taken on the address the plugin binds, not the wildcard: BSD-derived systems,
+        // macOS among them, let a specific address be bound beside a wildcard listener.
+        try (ServerSocket occupied = new ServerSocket(port, 0, InetAddress.getByName("127.0.0.1"))) {
             enable();
             assertFalse(plugin.isEnabled(), "the plugin disabled itself from onEnable");
             assertEquals(1, disableCalls);
@@ -510,6 +513,7 @@ class TickScopeLifecycleTest {
         TickScope instance = (TickScope) unsafeType.getMethod("allocateInstance", Class.class)
                 .invoke(theUnsafe.get(null), TickScope.class);
         set(instance, "foliaPlayerSampleGeneration", new AtomicLong());
+        set(instance, "reloadRequests", new AtomicLong());
         set(instance, "runtimeLock", new ReentrantLock());
         set(instance, "renderLock", new Object());
         for (Field field : TickScope.class.getDeclaredFields()) {

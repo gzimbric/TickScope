@@ -186,6 +186,69 @@ class CollectorIntegrationTest {
         assertEquals(new Snapshot.ServerInfo(10, 6, true, false, false), sample.server());
     }
 
+    @Test void perWorldOffPublishesNoChunkCountersAndNoScanMeansNoScanDuration() {
+        var events = new EventCounters();
+        events.recordChunkLoad("world", false);
+        worlds = List.of(world("world", false, List.of()));
+        var c = new MetricsCollector("test", false, false, events, "test", "test", "17", "paper", null,
+                Set.of(), Set.of());
+        var sample = c.collectPaper();
+        assertTrue(sample.chunkEvents().isEmpty(), "per-world: false covers the per-world chunk counters");
+        assertTrue(Double.isNaN(sample.entityCollectionSeconds()), "nothing scans, so there is no duration");
+        String rendered = PrometheusWriter.render(sample);
+        assertFalse(rendered.contains("mc_world_chunk_loads_total"));
+        assertFalse(rendered.contains("mc_entity_collection_duration_seconds"));
+        assertTrue(c.initialSnapshot().chunkEvents().isEmpty());
+
+        var scanning = collector(true, false, null, Set.of(), Set.of()).collectPaper();
+        assertEquals(0d, scanning.entityCollectionSeconds(), "a scan that has not finished yet reads zero");
+    }
+
+    @Test void thePlaceholderHasNoTpsToReport() {
+        var c = collector(true, true, null, Set.of(), Set.of());
+        String rendered = PrometheusWriter.render(c.initialSnapshot(), c.health());
+        assertFalse(rendered.contains("mc_tps"), "a made-up zero would satisfy a low-TPS alert");
+        assertTrue(rendered.contains("mc_tick_samples{server=\"test\"} 0\n"));
+        assertTrue(PrometheusWriter.render(c.collectPaper()).contains("mc_tps{server=\"test\",window=\"1m\"} 20\n"));
+    }
+
+    @Test void anErrorInTheScanIsCountedAndTheScanAbandoned() {
+        Chunk chunk = (Chunk) Proxy.newProxyInstance(getClass().getClassLoader(),
+                new Class<?>[]{Chunk.class}, (p, m, a) -> switch (m.getName()) {
+                    case "isLoaded" -> true;
+                    // What CraftBukkit throws for an entity class it has no Bukkit type for.
+                    case "getEntities" -> throw new AssertionError("Unknown entity");
+                    default -> throw new UnsupportedOperationException(m.getName());
+                });
+        worlds = List.of((World) Proxy.newProxyInstance(getClass().getClassLoader(),
+                new Class<?>[]{World.class}, (p, m, a) -> switch (m.getName()) {
+                    case "getName" -> "world";
+                    case "getLoadedChunks" -> new Chunk[]{chunk};
+                    default -> throw new UnsupportedOperationException(m.getName());
+                }));
+        var c = collector(true, true, null, Set.of(), Set.of());
+        assertThrows(AssertionError.class, () -> c.collectHeavyWorldDataStep(8, 600));
+        assertEquals(1, c.health().snapshot().get("world").failures());
+        // Abandoned, so the next tick waits out the interval instead of failing again.
+        c.collectHeavyWorldDataStep(8, 600);
+        assertEquals(1, c.health().snapshot().get("world").failures());
+    }
+
+    @Test void aWorldUnloadedDuringTheScanIsLeftOut() {
+        World arena = world("arena", false, List.of(entity(EntityType.ZOMBIE)));
+        World kept = world("world", false, List.of(entity(EntityType.CHICKEN)));
+        worlds = List.of(arena, kept);
+        var c = collector(true, true, null, Set.of(), Set.of());
+        c.collectHeavyWorldDataStep(1, 600);
+        assertTrue(c.heavyWorldData().totals().isEmpty(), "the scan is still under way");
+        worlds = List.of(kept);
+        for (int step = 0; step < 10 && c.heavyWorldData().totals().isEmpty(); step++) {
+            c.collectHeavyWorldDataStep(1, 600);
+        }
+        assertEquals(List.of(new Snapshot.WorldTotals("world", 1, 3)), c.heavyWorldData().totals());
+        assertEquals(List.of(new Snapshot.TypeCount("world", "chicken", 1)), c.heavyWorldData().types());
+    }
+
     @Test void placeholderSnapshotCarriesRealJvmProcessAndEventReadings() {
         var events = new EventCounters();
         events.recordLogin(org.bukkit.event.player.AsyncPlayerPreLoginEvent.Result.ALLOWED);

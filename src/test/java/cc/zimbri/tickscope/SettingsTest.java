@@ -16,8 +16,11 @@ import org.junit.jupiter.api.io.TempDir;
 import java.nio.file.Path;
 import java.nio.file.Files;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
+import java.util.logging.Handler;
+import java.util.logging.LogRecord;
 import java.util.logging.Logger;
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -181,6 +184,91 @@ class SettingsTest {
         config.set("entity-types.interval-ticks", 100);
         assertEquals(20, TickScope.parseSettings(config, logger).interval());
         assertEquals(100, TickScope.parseSettings(config, logger).scanInterval());
+    }
+
+    /** A logger that keeps what it is told, for the settings that warn instead of refusing. */
+    private static Logger capturing(List<String> warnings) {
+        Logger capturing = Logger.getAnonymousLogger();
+        capturing.setUseParentHandlers(false);
+        capturing.addHandler(new Handler() {
+            @Override public void publish(LogRecord record) { warnings.add(record.getMessage()); }
+            @Override public void flush() {}
+            @Override public void close() {}
+        });
+        return capturing;
+    }
+
+    @Test void lowersAbsurdIntervalsToTheMaximumInsteadOfLettingCollectionStop() {
+        var warnings = new ArrayList<String>();
+        var config = new YamlConfiguration();
+        config.set("collection-interval-ticks", Long.MAX_VALUE);
+        config.set("entity-types.interval-ticks", 5_000_000);
+        var settings = TickScope.parseSettings(config, capturing(warnings));
+        assertEquals(72_000, settings.interval());
+        assertEquals(1_728_000, settings.scanInterval());
+        assertEquals(2, warnings.size(), warnings.toString());
+    }
+
+    @Test void pointsAtKeysItDoesNotReadInsteadOfIgnoringThemInSilence() {
+        var warnings = new ArrayList<String>();
+        var config = new YamlConfiguration();
+        // A misspelling, a token indented under the wrong section, and a stray section.
+        config.set("auth_token", "misspelt-secret");
+        config.set("entity-types.enabled", true);
+        config.set("entity-types.auth-token", "nested-secret");
+        config.set("extras.one", 1);
+        config.set("extras.two", 2);
+        assertTrue(TickScope.parseSettings(config, capturing(warnings)).tokens().isEmpty());
+        assertEquals(3, warnings.size(), "one per mistake, and one for a whole unknown section: " + warnings);
+        assertTrue(warnings.stream().anyMatch(w -> w.contains("\"auth_token\"")));
+        assertTrue(warnings.stream().anyMatch(w -> w.contains("\"entity-types.auth-token\"")));
+        assertTrue(warnings.stream().noneMatch(w -> w.contains("secret")), "values are never repeated");
+
+        warnings.clear();
+        TickScope.parseSettings(new YamlConfiguration(), capturing(warnings));
+        assertTrue(warnings.isEmpty(), "defaults are not a mistake");
+
+        var scalar = new YamlConfiguration();
+        scalar.set("entity-types", false);
+        assertThrows(IllegalArgumentException.class, () -> TickScope.parseSettings(scalar, logger),
+                "a scalar would read as every key under it being absent");
+    }
+
+    @Test void refusesATopLevelKeySetTwice() throws Exception {
+        Path file = directory.resolve("config.yml");
+        // The shipped file ends with an empty auth-token; YAML keeps the last one.
+        Files.writeString(file, "auth-token: \"real-token\"\nport: 9200\nauth-token: \"\"\n");
+        var refused = assertThrows(IllegalArgumentException.class,
+                () -> TickScope.readSettings(file.toFile(), logger));
+        assertTrue(refused.getMessage().startsWith("auth-token is set more than once"), refused.getMessage());
+        assertFalse(refused.getMessage().contains("real-token"));
+
+        // Comments, nested keys and a name reused inside a section are not repeats.
+        Files.writeString(file, "# port: 1\nport: 9200\nentity-types:\n  enabled: false\n"
+                + "  port: ignored\nper-world: true\n");
+        assertEquals(9200, TickScope.readSettings(file.toFile(), logger).port());
+    }
+
+    @Test void rejectionMessagesNeverRepeatAToken() throws Exception {
+        var config = new YamlConfiguration();
+        config.set("auth-tokens", List.of(12345678));
+        var unquoted = assertThrows(IllegalArgumentException.class,
+                () -> TickScope.parseSettings(config, logger));
+        assertFalse(unquoted.getMessage().contains("12345678"), unquoted.getMessage());
+
+        Path file = directory.resolve("config.yml");
+        Files.writeString(file, "port: 9200\nauth-token: \"s3cret-value\n");
+        var yaml = assertThrows(InvalidConfigurationException.class,
+                () -> TickScope.readSettings(file.toFile(), logger));
+        assertTrue(yaml.getMessage().contains("s3cret-value"),
+                "the parser quotes the line it stopped at, which is why the log line is filtered");
+        String logged = TickScope.problem(yaml);
+        assertFalse(logged.contains("s3cret-value"), logged);
+        assertTrue(logged.startsWith("config.yml is not valid YAML:"), logged);
+        assertTrue(logged.contains("line 2"), logged);
+
+        assertEquals("port must be between 1 and 65535, but is 0",
+                TickScope.problem(new IllegalArgumentException("port must be between 1 and 65535, but is 0")));
     }
 
     @Test void validatesChunkBudget() {

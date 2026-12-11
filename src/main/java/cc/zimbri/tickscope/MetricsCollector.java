@@ -39,6 +39,7 @@ import java.lang.management.ThreadMXBean;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -68,6 +69,8 @@ final class MetricsCollector {
     private final Set<String> excludedWorlds;
     private final Set<String> allowedTypes;
     private final CollectionHealth health;
+    /** Whether the slow world scan runs at all: never on Folia, nor with both of its outputs off. */
+    private final boolean scans;
 
     CollectionHealth health() { return health; }
 
@@ -117,8 +120,8 @@ final class MetricsCollector {
                      Set<String> excludedWorlds, Set<String> allowedTypes) {
         this.excludedWorlds = Set.copyOf(excludedWorlds);
         this.allowedTypes = Set.copyOf(allowedTypes);
-        this.health = new CollectionHealth(!platform.equals("folia") && (perWorld || byType),
-                platform.equals("folia"));
+        this.scans = !platform.equals("folia") && (perWorld || byType);
+        this.health = new CollectionHealth(scans, platform.equals("folia"));
         this.serverId = serverId;
         this.perWorld = perWorld;
         this.byType = byType;
@@ -156,9 +159,10 @@ final class MetricsCollector {
      */
     Snapshot initialSnapshot() {
         return new Snapshot(serverId, tickScopeVersion, paperVersion, javaVersion, platform,
-                0d, 0d, Snapshot.Ticks.EMPTY, Snapshot.TickHistogram.EMPTY, new double[]{0, 0, 0},
+                0d, scanSeconds(), Snapshot.Ticks.EMPTY, Snapshot.TickHistogram.EMPTY, new double[0],
                 0, 0, 0, 0d, 0d, 0, null,
-                List.of(), List.of(), List.of(), events.chunkEvents(this::includedWorld),
+                List.of(), List.of(), List.of(),
+                perWorld ? events.chunkEvents(this::includedWorld) : List.of(),
                 List.of(), List.of(),
                 jvm(), proc(), events.snapshot());
     }
@@ -208,10 +212,18 @@ final class MetricsCollector {
             Snapshot sample = collect(folia, online);
             health.success("main");
             return sample;
-        } catch (RuntimeException e) {
+        } catch (RuntimeException | LinkageError | AssertionError e) {
+            // Errors are counted too: a server API that has gone missing surfaces as a
+            // LinkageError, and CraftBukkit reports an entity it cannot map with an
+            // AssertionError. Either would otherwise fail every collection uncounted.
             health.failure("main");
             throw e;
         }
+    }
+
+    /** The world scan's duration, or NaN where no scan runs so the series is absent, not zero. */
+    private double scanSeconds() {
+        return scans ? heavy.seconds() : Double.NaN;
     }
 
     boolean includedWorld(String world) { return !excludedWorlds.contains(world); }
@@ -230,14 +242,17 @@ final class MetricsCollector {
         double[] tps = folia ? new double[0] : Bukkit.getTPS();
 
         List<Snapshot.WorldStat> worlds = new ArrayList<>();
-        if (perWorld) {
-            for (World w : Bukkit.getWorlds()) {
-                if (!includedWorld(w.getName())) continue;
-                // Only genuine counter and configuration reads belong here. Entity and
-                // tile-entity totals iterate, so they live on the slower scan instead.
-                worlds.add(new Snapshot.WorldStat(w.getName(), w.getChunkCount(), w.getPlayerCount(),
-                        w.getViewDistance(), w.getSimulationDistance()));
-            }
+        Set<String> loadedWorlds = new HashSet<>();
+        for (World w : Bukkit.getWorlds()) {
+            String name = w.getName();
+            loadedWorlds.add(name);
+            if (!perWorld || !includedWorld(name)) continue;
+            // Only cheap reads belong here. Current Paper answers all four from a counter or a
+            // setting; older releases count loaded chunks with one pass over the chunk map,
+            // which is still far cheaper than the entity and tile-entity walks on the slower
+            // scan.
+            worlds.add(new Snapshot.WorldStat(name, w.getChunkCount(), w.getPlayerCount(),
+                    w.getViewDistance(), w.getSimulationDistance()));
         }
 
         PlayerSample playerSample = folia ? foliaPlayerSample() : paperPlayers();
@@ -249,10 +264,13 @@ final class MetricsCollector {
         Snapshot.Jvm jvm = jvm();
         Snapshot.Proc proc = proc();
         Map<String, Long> eventCounts = events.snapshot();
-        List<Snapshot.WorldChunkEvents> chunkEvents = events.chunkEvents(this::includedWorld);
+        // Asked with every loaded world even when per-world series are off, so the counters of
+        // unloaded worlds are still forgotten.
+        List<Snapshot.WorldChunkEvents> chunkEvents = events.chunkEvents(loadedWorlds,
+                world -> perWorld && includedWorld(world));
         double collectionSeconds = (System.nanoTime() - started) / NANOS_PER_SEC;
         return new Snapshot(serverId, tickScopeVersion, paperVersion, javaVersion, platform,
-                collectionSeconds, scan.seconds(), ticks, tickHistogram, tps,
+                collectionSeconds, scanSeconds(), ticks, tickHistogram, tps,
                 folia ? foliaOnlinePlayers : playerSample.online(), Bukkit.getMaxPlayers(),
                 Bukkit.getPluginManager().getPlugins().length,
                 playerSample.pingAverageSeconds(), playerSample.pingMaximumSeconds(),
@@ -309,9 +327,14 @@ final class MetricsCollector {
                 // Each world's chunk list is taken when the scan reaches it, not when the scan
                 // starts: a list captured hundreds of ticks earlier would be stale, and holding
                 // every world's list for the whole scan retains all of them at once.
-                if (entry.chunks == null) entry.chunks = entry.world.getLoadedChunks();
+                if (entry.chunks == null) {
+                    entry.chunks = stillLoaded(entry) ? entry.world.getLoadedChunks() : new Chunk[0];
+                }
                 if (activeScan.chunkIndex == entry.chunks.length) {
-                    activeScan.finishWorld(entry);
+                    // A scan of a large server spans many ticks. A world unloaded in the
+                    // meantime is left out rather than published as if it were still there.
+                    if (stillLoaded(entry)) activeScan.finishWorld(entry);
+                    entry.chunks = null;
                     activeScan.worldIndex++;
                     activeScan.chunkIndex = 0;
                     continue;
@@ -337,12 +360,29 @@ final class MetricsCollector {
                 scanCooldown = intervalTicks;
                 health.success("world");
             }
-        } catch (RuntimeException e) {
+        } catch (RuntimeException | LinkageError | AssertionError e) {
+            // Abandoned on errors as well: this task runs every tick, so a scan left in place
+            // would hit the same failure, and log it, twenty times a second.
             activeScan = null;
             scanCooldown = intervalTicks;
             health.failure("world");
             throw e;
         }
+    }
+
+    private static boolean stillLoaded(WorldEntry entry) {
+        for (World world : Bukkit.getWorlds()) {
+            if (world == entry.world) return true;
+        }
+        return false;
+    }
+
+    /**
+     * Drops a scan in progress, which holds worlds and chunk arrays. Called when the plugin is
+     * disabled, so a disabled plugin does not pin them until it is enabled again.
+     */
+    void abandonScan() {
+        activeScan = null;
     }
 
     private final class WorldScan {
@@ -465,7 +505,7 @@ final class MetricsCollector {
     /**
      * Paper hands back the raw per-tick durations in nanoseconds, so the percentiles are
      * computed here rather than approximated — no histogram library needed. Unfilled
-     * slots read as zero for the first few minutes and are dropped.
+     * slots read as zero for the first few seconds and are dropped.
      */
     static Snapshot.Ticks summarise(long[] raw) {
         if (raw == null || raw.length == 0) return Snapshot.Ticks.EMPTY;

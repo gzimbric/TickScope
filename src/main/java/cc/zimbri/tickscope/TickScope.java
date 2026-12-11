@@ -23,17 +23,23 @@ import org.bukkit.plugin.java.JavaPlugin;
 
 import java.io.IOException;
 import java.io.File;
+import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.configuration.InvalidConfigurationException;
 import org.bukkit.configuration.file.FileConfiguration;
 import org.bukkit.configuration.file.YamlConfiguration;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
+import java.util.HashSet;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.List;
 import java.util.LinkedHashSet;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 
@@ -62,6 +68,9 @@ public final class TickScope extends JavaPlugin {
     private TickHistogram tickHistogram;
     private ScrapeStats scrapeStats;
     private final AtomicLong foliaPlayerSampleGeneration = new AtomicLong();
+    /** Numbers each reload as its file is read, so an older read is never applied over a newer one. */
+    private final AtomicLong reloadRequests = new AtomicLong();
+    private long appliedReload;
     private final ReentrantLock runtimeLock = new ReentrantLock();
     private final Object renderLock = new Object();
     private volatile MetricsCollector collector;
@@ -88,9 +97,16 @@ public final class TickScope extends JavaPlugin {
                     && path.equals(other.path)
                     && maxConnectionsPerAddress == other.maxConnectionsPerAddress;
         }
+
+        /** The generated form would print the tokens, and a settings object is easy to log. */
+        @Override
+        public String toString() {
+            return "Settings[server=" + serverId + ", endpoint=" + bind + ":" + port + path
+                    + ", tokens=" + tokens.size() + "]";
+        }
     }
 
-    private enum ReloadResult { RELOADED, ROLLED_BACK, DISABLED }
+    private enum ReloadResult { RELOADED, ROLLED_BACK, DISABLED, SUPERSEDED, STOPPED }
 
     @Override
     public void onEnable() {
@@ -118,7 +134,7 @@ public final class TickScope extends JavaPlugin {
             active = settings;
             logServing(settings);
         } catch (IllegalArgumentException | IOException | InvalidConfigurationException e) {
-            getLogger().severe("Could not start TickScope — " + e.getMessage());
+            getLogger().severe("Could not start TickScope — " + problem(e));
             getServer().getPluginManager().disablePlugin(this);
         } catch (RuntimeException e) {
             // Paper disables a plugin whose onEnable throws, but the stack trace it prints does
@@ -145,10 +161,16 @@ public final class TickScope extends JavaPlugin {
             }
             try {
                 if (foliaPlayers != null) foliaPlayers.close();
+                // A scan in progress holds worlds and chunk arrays, and this object outlives
+                // the disable.
+                MetricsCollector current = collector;
+                if (current != null) current.abandonScan();
+            } catch (RuntimeException e) {
+                getLogger().warning("Could not release the collectors: " + e.getMessage());
             } finally {
                 foliaPlayers = null;
+                stopHttp();
             }
-            stopHttp();
         } finally {
             runtimeLock.unlock();
         }
@@ -177,10 +199,17 @@ public final class TickScope extends JavaPlugin {
                 // changes nothing, and Folia's global-region task, which shares the lock, must
                 // never wait on disk I/O.
                 final Settings next;
+                final long request;
                 try {
-                    next = readSettings();
+                    // Numbered and read as one step, so the numbers are in the order the file
+                    // was read. Only reload commands take this monitor; the collection task
+                    // never does.
+                    synchronized (reloadRequests) {
+                        request = reloadRequests.incrementAndGet();
+                        next = readSettings();
+                    }
                 } catch (IllegalArgumentException | IOException | InvalidConfigurationException e) {
-                    getLogger().warning("Reload rejected — " + e.getMessage());
+                    getLogger().warning("Reload rejected — " + problem(e));
                     sender.sendMessage(
                             "Reload rejected; the configuration is not valid and the previous one "
                                     + "is still active. The server log says which setting.");
@@ -189,11 +218,22 @@ public final class TickScope extends JavaPlugin {
                 ReloadResult result;
                 runtimeLock.lock();
                 try {
-                    result = reloadRuntime(next);
+                    // Folia runs commands on their own regions, so two reloads can read the
+                    // file in one order and reach this lock in the other.
+                    if (request < appliedReload) {
+                        result = ReloadResult.SUPERSEDED;
+                    } else {
+                        appliedReload = request;
+                        result = reloadRuntime(next);
+                    }
                 } finally {
                     runtimeLock.unlock();
                 }
                 switch (result) {
+                    case SUPERSEDED -> sender.sendMessage(
+                            "A newer reload was applied first; nothing changed.");
+                    case STOPPED -> sender.sendMessage(
+                            "TickScope is disabled; nothing was reloaded.");
                     case RELOADED -> sender.sendMessage("Reloaded.");
                     case ROLLED_BACK -> sender.sendMessage(
                             "Could not open the new endpoint; rolled back to the previous one.");
@@ -242,20 +282,25 @@ public final class TickScope extends JavaPlugin {
                 : "required (" + settings.tokens.size() + " accepted token"
                 + (settings.tokens.size() == 1 ? ")" : "s)")));
         if (scheduler.isFolia()) {
-            sender.sendMessage("  tick-metrics: regional TPS"
-                    + (s.regionTickDurations().isEmpty() ? " (regional MSPT unavailable)"
-                    : " and average MSPT"));
+            // What the server offers, not what the last sample held: with nobody online there
+            // is no sample, and that is not the same as an API this server lacks.
+            FoliaPlayerSampler players = foliaPlayers;
+            boolean tps = players != null && players.regionTpsAvailable();
+            boolean mspt = players != null && players.regionTickDurationsAvailable();
+            sender.sendMessage("  tick-metrics: regional TPS "
+                    + (tps ? "available" : "unavailable on this server")
+                    + ", regional MSPT " + (mspt ? "available" : "unavailable on this server"));
             sender.sendMessage("  region-tps-windows: " + s.regionTps().size());
             sender.sendMessage("  region-mspt-windows: " + s.regionTickDurations().size());
         } else {
-            sender.sendMessage(String.format(
+            sender.sendMessage(String.format(Locale.ROOT,
                     "  mspt avg %.2f  p95 %.2f  max %.2f  (%d samples)",
                     s.ticks().averageSeconds() * 1000,
                     s.ticks().p95Seconds() * 1000,
                     s.ticks().maximumSeconds() * 1000,
                     s.ticks().samples()));
         }
-        sender.sendMessage(String.format(
+        sender.sendMessage(String.format(Locale.ROOT,
                 "  players %d/%d  worlds %d  collection %.3f ms",
                 s.playersOnline(), s.playersMax(), s.worlds().size(),
                 s.collectionSeconds() * 1000));
@@ -273,13 +318,89 @@ public final class TickScope extends JavaPlugin {
 
     static Settings readSettings(File file, Logger logger)
             throws IOException, InvalidConfigurationException {
-        // Unlike loadConfiguration/reloadConfig, load propagates malformed YAML and I/O errors.
+        // Unlike loadConfiguration/reloadConfig, this propagates malformed YAML and I/O errors.
+        // Undecodable bytes are replaced rather than refused, as Bukkit's own loader does.
+        String text = new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8);
+        refuseRepeatedKeys(text);
         YamlConfiguration candidate = new YamlConfiguration();
-        candidate.load(file);
+        candidate.loadFromString(text);
         return parseSettings(candidate, logger);
     }
 
+    private static final Pattern TOP_LEVEL_KEY = Pattern.compile("(?m)^([A-Za-z0-9_-]+)[ \\t]*:");
+
+    /**
+     * YAML keeps the last of two identical keys and says nothing. The shipped file already has
+     * {@code auth-token: ""}, so a token added on a new line above it was silently discarded
+     * and the endpoint stayed open. Top-level keys are the ones this file sets one per line, and
+     * a line starting in the first column can only be a top-level key, so they are checked here.
+     */
+    static void refuseRepeatedKeys(String yaml) {
+        Set<String> seen = new HashSet<>();
+        Matcher key = TOP_LEVEL_KEY.matcher(yaml.startsWith("\uFEFF") ? yaml.substring(1) : yaml);
+        while (key.find()) {
+            if (!seen.add(key.group(1))) {
+                throw new IllegalArgumentException(key.group(1) + " is set more than once; "
+                        + "only the last one would count, so remove the others");
+            }
+        }
+    }
+
+    /**
+     * What to log for a rejected configuration. SnakeYAML quotes the source line it stopped at,
+     * and that line can be the one holding a token, so only its description of the problem and
+     * the position are kept.
+     */
+    static String problem(Exception e) {
+        String message = String.valueOf(e.getMessage());
+        // This one's message is the bare path.
+        if (e instanceof NoSuchFileException) return "config.yml does not exist: " + message;
+        if (!(e instanceof InvalidConfigurationException)) return message;
+        StringBuilder out = new StringBuilder("config.yml is not valid YAML:");
+        for (String line : message.split("\\R")) {
+            // The quoted source line and the caret under it are the indented ones.
+            if (line.startsWith("    ") || line.isBlank()) continue;
+            out.append(' ').append(line.strip());
+        }
+        return out.toString();
+    }
+
+    /** Every key this plugin reads. Anything else in the file is a mistake worth pointing at. */
+    private static final Set<String> KNOWN_KEYS = Set.of("server-id", "bind-address", "port",
+            "path", "auth-token", "auth-tokens", "max-connections-per-address",
+            "collection-interval-ticks", "per-world", "entity-types", "entity-types.enabled",
+            "entity-types.interval-ticks", "entity-types.chunks-per-tick",
+            "entity-types.allowlist", "exclude-worlds");
+
+    /** An hour and a day: far beyond any useful cadence, and far below where tick arithmetic wraps. */
+    private static final long MAX_COLLECTION_INTERVAL_TICKS = 72_000L;
+    private static final long MAX_SCAN_INTERVAL_TICKS = 1_728_000L;
+
+    /**
+     * A key this plugin does not read is ignored by YAML, which is how {@code auth_token} or
+     * an {@code auth-token} indented under another section left an endpoint without
+     * authentication and without a word in the log. Unknown keys are reported, not refused:
+     * a stray key from an older version must not stop the server's metrics.
+     */
+    private static void warnAboutUnknownKeys(FileConfiguration config, Logger logger) {
+        for (String key : config.getKeys(true)) {
+            if (KNOWN_KEYS.contains(key)) continue;
+            int parent = key.lastIndexOf('.');
+            // One warning for an unknown section, not one per key inside it.
+            if (parent > 0 && !KNOWN_KEYS.contains(key.substring(0, parent))) continue;
+            logger.warning("Unknown setting \"" + key + "\" is ignored; check its spelling and "
+                    + "indentation against the default config.yml");
+        }
+    }
+
     static Settings parseSettings(FileConfiguration config, Logger logger) {
+        warnAboutUnknownKeys(config, logger);
+        Object entityTypes = config.get("entity-types");
+        if (entityTypes != null && !(entityTypes instanceof ConfigurationSection)) {
+            // A scalar here would read as "every key under it is absent", so all defaults.
+            throw new IllegalArgumentException("entity-types must be a section holding enabled, "
+                    + "interval-ticks, chunks-per-tick and allowlist");
+        }
         String serverId = required(config, "server-id", "paper");
         String bind = unbracketed(required(config, "bind-address", "127.0.0.1"));
         long configuredPort = integral(config, "port", 9101L);
@@ -298,12 +419,16 @@ public final class TickScope extends JavaPlugin {
                     "path must not start with '//' or contain '%'");
         }
         List<String> tokens = tokens(config);
-        long interval = atLeast(logger, "collection-interval-ticks",
-                integral(config, "collection-interval-ticks", 100L), 20L);
+        long interval = atMost(logger, "collection-interval-ticks",
+                atLeast(logger, "collection-interval-ticks",
+                        integral(config, "collection-interval-ticks", 100L), 20L),
+                MAX_COLLECTION_INTERVAL_TICKS);
         boolean perWorld = bool(config, "per-world", true);
         boolean byType = bool(config, "entity-types.enabled", true);
-        long scanInterval = atLeast(logger, "entity-types.interval-ticks",
-                integral(config, "entity-types.interval-ticks", 600L), 100L);
+        long scanInterval = atMost(logger, "entity-types.interval-ticks",
+                atLeast(logger, "entity-types.interval-ticks",
+                        integral(config, "entity-types.interval-ticks", 600L), 100L),
+                MAX_SCAN_INTERVAL_TICKS);
         long scanChunks = integral(config, "entity-types.chunks-per-tick", 32L);
         if (scanChunks < 1 || scanChunks > 1000) {
             throw new IllegalArgumentException("entity-types.chunks-per-tick must be between 1 and 1000");
@@ -349,7 +474,10 @@ public final class TickScope extends JavaPlugin {
         return Set.copyOf(stringList(config, key));
     }
 
-    /** The configured strings, trimmed, in the order written, without blanks or duplicates. */
+    /**
+     * The configured strings, trimmed, in the order written and without duplicates. A blank
+     * entry is refused rather than dropped.
+     */
     private static List<String> stringList(FileConfiguration config, String key) {
         Object value = config.get(key);
         if (value == null) return List.of();
@@ -359,8 +487,11 @@ public final class TickScope extends JavaPlugin {
         Set<String> result = new LinkedHashSet<>();
         for (Object item : list) {
             if (!(item instanceof String text)) {
+                // A token is never echoed: the operator's next step is to quote that same
+                // value, and the server log is read by more people than config.yml is.
                 throw new IllegalArgumentException(key + " must contain only strings, but has "
-                        + quoted(item));
+                        + (key.startsWith("auth-token") ? "an entry of another type; put it in quotes"
+                        : quoted(item)));
             }
             if (text.isBlank()) {
                 throw new IllegalArgumentException(key + " must not contain an empty entry");
@@ -449,6 +580,14 @@ public final class TickScope extends JavaPlugin {
         return minimum;
     }
 
+    /** Too-slow intervals are lowered the same way: a huge value would stop collection quietly. */
+    private static long atMost(Logger logger, String key, long value, long maximum) {
+        if (value <= maximum) return value;
+        logger.warning(key + " is " + value + ", which is above the supported maximum of "
+                + maximum + "; using " + maximum);
+        return maximum;
+    }
+
     private static int checkedPort(long port) {
         if (port < 1 || port > 65535) {
             throw new IllegalArgumentException("port must be between 1 and 65535, but is " + port);
@@ -491,10 +630,12 @@ public final class TickScope extends JavaPlugin {
             if (foliaPlayers == null) foliaPlayers = new FoliaPlayerSampler(scheduler);
             sampler = scheduler.repeatGlobal(() -> guarded(this::collectFolia), 1L, settings.interval);
             // The world scan reads chunk and entity data the global region does not own, so it
-            // has no safe home on Folia at all.
-            getLogger().info("Per-world entity, tile-entity and entity-type metrics are "
-                    + "unavailable on Folia: walking a world crosses region ownership boundaries. "
-                    + "Chunk and player counts are still published.");
+            // has no safe home on Folia at all. Only worth saying to someone who asked for it.
+            if (settings.perWorld || settings.byType) {
+                getLogger().info("Per-world entity, tile-entity and entity-type metrics are "
+                        + "unavailable on Folia: walking a world crosses region ownership boundaries. "
+                        + "Chunk and player counts are still published.");
+            }
         } else {
             // Paper configuration is applied on the main thread, so publish a real sample now.
             // The sample is guarded like every scheduled one: a failing Bukkit read must not
@@ -502,8 +643,8 @@ public final class TickScope extends JavaPlugin {
             Snapshot first = null;
             try {
                 first = collector.collectPaper();
-            } catch (RuntimeException e) {
-                getLogger().warning("Collection failed; retaining the last sample: " + e.getMessage());
+            } catch (RuntimeException | LinkageError | AssertionError e) {
+                getLogger().warning("Collection failed; retaining the last sample: " + e);
             }
             if (first != null) latest = first;
             else if (!keepCurrent) latest = collector.initialSnapshot();
@@ -517,18 +658,26 @@ public final class TickScope extends JavaPlugin {
         }
     }
 
+    /**
+     * Errors are caught along with exceptions: an API the server no longer has arrives as a
+     * LinkageError and an entity CraftBukkit cannot map as an AssertionError, and either would
+     * otherwise reach the scheduler as a stack trace on every run.
+     */
     private void guarded(Runnable collection) {
         try {
             collection.run();
-        } catch (RuntimeException e) {
-            getLogger().warning("Collection failed; retaining the last sample: " + e.getMessage());
+        } catch (RuntimeException | LinkageError | AssertionError e) {
+            getLogger().warning("Collection failed; retaining the last sample: " + e);
         }
     }
 
     private void collectFolia() {
         // Capture one configuration under the same lock used by reload. Already-running
         // entity callbacks retain their old collector and cannot update its replacement.
-        runtimeLock.lock();
+        // A reload holds the lock while it opens a socket, which can involve a name lookup;
+        // the global region skips this cycle rather than wait for that, and the reload
+        // schedules collection again itself.
+        if (!runtimeLock.tryLock()) return;
         try {
             if (stopped) return;
             var online = List.copyOf(getServer().getOnlinePlayers());
@@ -543,6 +692,9 @@ public final class TickScope extends JavaPlugin {
     }
 
     private ReloadResult reloadRuntime(Settings next) {
+        // A reload that was waiting for the lock while another one ended in a disable.
+        if (stopped || http == null) return ReloadResult.STOPPED;
+        boolean hadTokens = active != null && !active.tokens.isEmpty();
         if (next.sameEndpoint(active)) {
             http.tokens(next.tokens);
         } else {
@@ -567,15 +719,26 @@ public final class TickScope extends JavaPlugin {
         configureCollector(next);
         active = next;
         logServing(next);
+        if (hadTokens && next.tokens.isEmpty()) {
+            getLogger().warning("Authentication is now off: the reloaded configuration has no "
+                    + "auth-token, so anyone who can reach the endpoint can read it");
+        }
         return ReloadResult.RELOADED;
     }
 
     private void startHttp(Settings settings) throws IOException {
-        MetricsHttpServer candidate = new MetricsHttpServer(settings.bind, settings.port,
-                settings.path, settings.tokens, this::renderMetrics,
-                failure -> getLogger().log(Level.WARNING, "Rendering the metrics body failed", failure),
-                scrapeStats,
-                MetricsHttpServer.Options.withConnectionsPerAddress(settings.maxConnectionsPerAddress));
+        MetricsHttpServer candidate;
+        try {
+            candidate = new MetricsHttpServer(settings.bind, settings.port,
+                    settings.path, settings.tokens, this::renderMetrics,
+                    failure -> getLogger().log(Level.WARNING, "Rendering the metrics body failed", failure),
+                    scrapeStats,
+                    MetricsHttpServer.Options.withConnectionsPerAddress(settings.maxConnectionsPerAddress));
+        } catch (IOException e) {
+            // "Address already in use" alone does not say which address.
+            throw new IOException("cannot listen on " + settings.bind + ":" + settings.port
+                    + ": " + e.getMessage(), e);
+        }
         try {
             candidate.start();
         } catch (RuntimeException e) {

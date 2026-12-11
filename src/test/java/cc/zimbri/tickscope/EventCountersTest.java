@@ -59,6 +59,31 @@ class EventCountersTest {
     }
 
     @Test
+    void loadedWorldsArePublishedFromZeroAndUnloadedOnesAreForgotten() {
+        EventCounters counters = new EventCounters();
+        counters.recordChunkLoad("arena-1", true);
+        counters.recordChunkLoad("world", false);
+
+        // arena-1 has been unloaded since; lobby is loaded but has fired no chunk event yet.
+        var loaded = java.util.List.of("world", "lobby");
+        assertEquals(java.util.List.of(
+                new Snapshot.WorldChunkEvents("lobby", 0, 0, 0),
+                new Snapshot.WorldChunkEvents("world", 1, 0, 0)), counters.chunkEvents(loaded, w -> true));
+        assertEquals(2, counters.chunkEvents(w -> true).size(), "the unloaded world is no longer held");
+
+        // A loaded world that is excluded keeps counting, so including it again resets nothing.
+        counters.recordChunkLoad("lobby", false);
+        assertEquals(java.util.List.of(new Snapshot.WorldChunkEvents("world", 1, 0, 0)),
+                counters.chunkEvents(loaded, w -> w.equals("world")));
+        assertEquals(new Snapshot.WorldChunkEvents("lobby", 1, 0, 0),
+                counters.chunkEvents(loaded, w -> true).get(0));
+
+        // A name that comes back starts again from zero, which rate() reads as a counter reset.
+        assertEquals(new Snapshot.WorldChunkEvents("arena-1", 0, 0, 0),
+                counters.chunkEvents(java.util.List.of("arena-1"), w -> true).get(0));
+    }
+
+    @Test
     void everyEventSeriesExistsFromTheStartInAStableOrder() throws NoSuchMethodException {
         EventCounters counters = new EventCounters();
         assertEquals(java.util.List.of("login", "join", "quit", "chat", "death", "command", "kick"),
