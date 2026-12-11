@@ -16,9 +16,12 @@ permissions:
   contents: read
 
 # Shared with release.yml: both mutate the same Modrinth project and must never overlap.
+# queue: max has to be set in both files, for the reason given there: without it a run
+# that arrives while another is waiting cancels the one waiting.
 concurrency:
   group: modrinth-publish
   cancel-in-progress: false
+  queue: max
 
 jobs:
   sync:

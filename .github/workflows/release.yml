@@ -19,9 +19,17 @@ permissions:
 # One group for every workflow that mutates the Modrinth project. Serializing per tag is
 # not enough: a release and a re-synchronization would otherwise run together, each acting
 # on its own stale view of which version is featured.
+#
+# queue: max turns the group into a real queue. Without it a group holds one running and
+# one waiting run, and every new arrival cancels the one waiting, so three tags pushed in a
+# row published the first and the last and silently dropped the middle one. Queued runs
+# still execute strictly one at a time, which is all the featured-version race needs. The
+# order they run in is not guaranteed and does not matter: each run works out whether it is
+# the newest release after it has the lock, from tags fetched at that moment.
 concurrency:
   group: modrinth-publish
   cancel-in-progress: false
+  queue: max
 
 env:
   RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
