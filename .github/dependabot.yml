@@ -2,6 +2,11 @@ version: 2
 updates:
   # Action versions on main went a whole generation stale and only surfaced as a runner
   # deprecation warning. This keeps them current without anyone having to notice.
+  #
+  # The workflows pin every action to a commit SHA with the release in a trailing comment
+  # (`uses: owner/action@<sha> # v1.2.3`). Dependabot rewrites the SHA and the comment
+  # together, so this entry is the only thing that moves those pins: remove it and they
+  # stay where they are for good. A new `uses:` line has to follow the same form.
   - package-ecosystem: github-actions
     directory: "/"
     schedule:

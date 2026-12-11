@@ -16,20 +16,24 @@ permissions:
   contents: read
 
 # Shared with release.yml: both mutate the same Modrinth project and must never overlap.
+# queue: max has to be set in both files, for the reason given there: without it a run
+# that arrives while another is waiting cancels the one waiting.
 concurrency:
   group: modrinth-publish
   cancel-in-progress: false
+  queue: max
 
 jobs:
   sync:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # Always main, whichever branch the run was started from: the page is published
           # from this checkout's README, changelog and scripts.
           ref: main
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Build release notes
         env:
