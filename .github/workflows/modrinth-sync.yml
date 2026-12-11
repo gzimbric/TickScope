@@ -24,12 +24,13 @@ jobs:
   sync:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # Always main, whichever branch the run was started from: the page is published
           # from this checkout's README, changelog and scripts.
           ref: main
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Build release notes
         env:
