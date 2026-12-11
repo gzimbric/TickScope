@@ -24,8 +24,8 @@ BLOB="https://github.com/${PROJECT}/blob/main"
 
 body=$(RAW="$RAW" BLOB="$BLOB" perl -0pe '
   s#src="((?!https?://)[^"]+)"#src="$ENV{RAW}/$1"#g;
-  s#\]\(((?!https?://|\#)[^)]+\.(?:png|jpg|jpeg|gif|svg|json|ya?ml))\)#]($ENV{RAW}/$1)#g;
-  s#\]\(((?!https?://|\#)[^)]+)\)#]($ENV{BLOB}/$1)#g;
+  s#\]\(((?!https?://|mailto:|\#)[^)]+\.(?:png|jpg|jpeg|gif|svg|json|ya?ml))\)#]($ENV{RAW}/$1)#g;
+  s#\]\(((?!https?://|mailto:|\#)[^)]+)\)#]($ENV{BLOB}/$1)#g;
   s{^\[!\[[^\n]*\n}{}mg;
   s{(^\# [^\n]*\n)\n+}{$1\n}m;
   s#^1\. \[Download the latest release\]\([^)]*\)\.#1. Download the latest jar from the **Files** tab at the top of this page.#m;
@@ -36,7 +36,9 @@ body=$(RAW="$RAW" BLOB="$BLOB" perl -0pe '
 ' "$README")
 
 # A relative link that the rules above did not catch would be a dead link on Modrinth.
-leftover=$(perl -ne 'print "$.: $_" if /\]\((?!https?:\/\/|#)/ || /src="(?!https?:\/\/)/' <<<"$body" || true)
+# Also the forms the rewrite does not know: single-quoted and href attributes, and
+# reference-style definitions.
+leftover=$(perl -ne 'print "$.: $_" if /\]\((?!https?:\/\/|mailto:|#)/ || /(?:src|href)=["\x27](?!https?:\/\/|mailto:|#)/ || /^\[[^\]]+\]:\s+(?!https?:\/\/|mailto:)/' <<<"$body" || true)
 if [[ -n "$leftover" ]]; then
   echo "modrinth-body.sh: relative links survived the rewrite:" >&2
   echo "$leftover" >&2

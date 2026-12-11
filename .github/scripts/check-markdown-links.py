@@ -21,16 +21,25 @@ EXTERNAL_SCHEMES = ("http://", "https://", "mailto:", "tel:")
 
 
 def github_slug(value: str) -> str:
+    """The anchor GitHub gives a heading.
+
+    GitHub lowercases, drops everything but word characters, hyphens and spaces, and turns each
+    space into a hyphen. It keeps underscores and does not merge neighbouring hyphens, so
+    "A — B" is ``a--b`` and "snake_case" stays ``snake_case``.
+    """
     value = re.sub(r"<[^>]+>", "", value)
-    value = re.sub(r"[`*_~]", "", value).strip().lower()
+    value = re.sub(r"[`*~]", "", value).strip().lower()
     value = re.sub(r"[^\w\- ]", "", value, flags=re.UNICODE)
-    return re.sub(r"[ -]+", "-", value).strip("-")
+    return value.replace(" ", "-")
 
 
 def markdown_files(arguments: list[str]) -> list[Path]:
     files: set[Path] = set()
     for argument in arguments:
         path = Path(argument)
+        if not path.exists():
+            # A renamed directory must not turn the check into "all links resolve across 0 files".
+            raise SystemExit(f"check-markdown-links.py: {argument} does not exist")
         if path.is_dir():
             files.update(path.rglob("*.md"))
         elif path.suffix.lower() == ".md" and path.exists():
