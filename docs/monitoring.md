@@ -60,11 +60,14 @@ tick rate of zero rather than a stall.
 ## Chunk churn
 
 `mc_world_chunk_loads_total`, `mc_world_chunk_unloads_total` and
-`mc_world_chunk_generations_total` count chunk events per world for the life of the process,
-on Paper and Folia alike. The loaded-chunk gauge hides churn because loads and unloads cancel
-out; `rate()` over these counters shows it, and generation is the most expensive thing a tick
-does. `exclude-worlds` applies when the snapshot is taken, so excluding and re-including a
-world never resets its counts.
+`mc_world_chunk_generations_total` count chunk events for every loaded world, on Paper and
+Folia alike. The loaded-chunk gauge hides churn because loads and unloads cancel out;
+`rate()` over these counters shows it, and generation is the most expensive thing a tick
+does. They follow `per-world`, like the other per-world totals. `exclude-worlds`
+applies when the snapshot is taken, so excluding and re-including a world never resets its
+counts. A world's counters start at zero when it loads and are dropped when it unloads, so a
+server that creates a world per match does not accumulate series; if the same name loads
+again it starts from zero, which `rate()` handles as a counter reset.
 
 ## JVM pools and file descriptors
 
@@ -143,8 +146,8 @@ if your job uses another name. The other rules select TickScope metrics across j
 These rules define alerts; configure Alertmanager separately to deliver notifications.
 
 The included thresholds are starting points: 30 seconds for main/player freshness,
-120 seconds for world freshness, TPS below 18 for five minutes, regional average MSPT
-above 50 for five minutes, heap usage above 90% for ten minutes, and more than 80% of the
+120 seconds for world freshness, TPS below 18 for five minutes, regional average tick time
+above 50 ms (0.05 s) for five minutes, heap usage above 90% for ten minutes, and more than 80% of the
 file descriptor limit in use for ten minutes. Increase freshness
 thresholds if you lengthen collection intervals, and allow room for server lag and scraping.
 The world scan's period is `entity-types.interval-ticks` plus the scan itself, which takes

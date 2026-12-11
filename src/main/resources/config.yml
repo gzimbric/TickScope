@@ -1,4 +1,8 @@
 # TickScope — Prometheus exporter for Paper and Folia. No runtime dependencies.
+#
+# The file has to mean what it says: a value of the wrong type or a top-level key set twice
+# is refused, and a key TickScope does not know is reported in the log. /tickscope reload
+# keeps the running configuration when the new one is refused.
 
 # Value of the `server` label on every metric. Keep this equal to the Loki `host`
 # label so metrics and logs line up when correlating in Grafana.
@@ -39,11 +43,14 @@ max-connections-per-address: 2
 
 # How often to sample on Paper's main thread or Folia's global region. 100 ticks = 5s.
 # Entity and tile-entity walks run separately on the slower scan cadence below.
-# Sampling faster than Prometheus scrapes usually buys nothing. Minimum 20; a lower value
-# is raised to 20 with a warning in the log.
+# Sampling faster than Prometheus scrapes usually buys nothing. Minimum 20 and maximum
+# 72000 (one hour); a value outside that is moved to the nearer limit with a warning in the
+# log.
 collection-interval-ticks: 100
 
-# Per-world entity / tile-entity / chunk / player series.
+# The per-world series: entities, tile entities, loaded chunks, players, view and simulation
+# distance, and the chunk load, unload and generation counters. The entity-type breakdown
+# has its own switch below.
 per-world: true
 
 # Readings that have to walk the world rather than read a counter run on this slower
@@ -58,8 +65,8 @@ entity-types:
   enabled: true
   # Idle ticks between the end of one world scan and the start of the next. The scan
   # itself takes about one tick per chunks-per-tick loaded chunks, so the time between two
-  # samples is this plus the scan. Minimum 100; a lower value is raised to 100 with a
-  # warning in the log.
+  # samples is this plus the scan. Minimum 100 and maximum 1728000 (one day); a value
+  # outside that is moved to the nearer limit with a warning in the log.
   interval-ticks: 600
   # Maximum loaded chunks inspected on one Paper tick, 1 to 1000. A scan may span many
   # ticks; the last complete sample stays published until the next one finishes.

@@ -26,8 +26,9 @@ Install TickScope on Paper or a compatible server. The project supports Paper/Pu
 and Folia-compatible servers, including Canvas on supported modern releases. The plugin targets
 Java 17; use the Java version required by your Minecraft server, which may be newer.
 
-Minecraft 26.3 is listed for compatibility and checked against Paper's stable 26.3 API.
-Runtime compatibility on 26.3 has not been smoke-tested by the maintainer.
+Minecraft 26.3 and 26.4 are listed for compatibility and checked against Paper's 26.3 and
+26.4 APIs. The plugin has been run on Paper 26.3, Folia 26.3 and Paper's 26.4 builds; Paper
+26.4 is still in alpha, so use a stable Paper release for production servers.
 
 Spigot, Bukkit-only servers, Velocity, and BungeeCord are not supported. In a proxy network,
 install the plugin on each backend and configure a unique `server-id` for each one.

@@ -97,8 +97,9 @@ Paper 1.18.2+, Paper-compatible Purpur servers, Folia, and Folia-compatible Canv
 supported. Spigot, Bukkit, Velocity, and BungeeCord are not supported. Install TickScope on each
 backend in a proxy network and assign each server a unique `server-id`.
 
-Minecraft 26.3 is listed for compatibility, and CI compiles and tests against Paper's stable
-26.3 API. Runtime compatibility on 26.3 has not been smoke-tested by the maintainer.
+Minecraft 26.3 and 26.4 are listed for compatibility. CI compiles and tests against Paper's
+26.3 and 26.4 APIs, and the plugin has been run on Paper 26.3, Folia 26.3 and Paper's 26.4
+builds. Paper 26.4 is still in alpha, so use a stable Paper release for production servers.
 
 Paper exposes a single server tick, so TickScope publishes exact `mc_tick_duration_seconds`,
 `mc_tick_samples`, and `mc_tps` series there. Folia has no truthful server-wide equivalent. On Folia, those series are

@@ -4,6 +4,65 @@ Release notes are written here by hand. The release workflow reads the section m
 version being tagged and uses it verbatim for the GitHub release and the Modrinth changelog,
 so this file is the one place a user-facing change gets described.
 
+## Unreleased
+
+Fixes:
+
+- On Linux, a reload that kept the port but changed `path` or
+  `max-connections-per-address` could fail with "Address already in use" and roll back, or
+  disable the plugin if the rollback lost the same race: the old listener was still letting go
+  of the port when the new one bound it. Closing the endpoint now waits for that.
+- `per-world: false` left the per-world chunk counters published, although the setting is
+  documented as covering them. They now follow it like the other per-world series.
+- The chunk counters kept a set of series for every world name ever seen, so a server that
+  creates a world per match grew three series per match until restart. A world's counters are
+  dropped when it unloads and exist from zero as soon as it loads, which also means
+  `increase()` no longer misses a world's first chunk event.
+- A key TickScope does not read was ignored in silence, so `auth_token: …`, or an `auth-token`
+  indented under another section, left the endpoint without authentication and without a line
+  in the log. Unknown keys are now reported by name. A top-level key set twice is refused,
+  because YAML keeps the last one and the shipped `auth-token: ""` would win over a token added
+  above it, and `entity-types` written as anything but a section is refused instead of reading
+  as all defaults.
+- Messages about a rejected configuration could put a token in the server log: an unquoted
+  number in `auth-tokens` was echoed, and a YAML syntax error quoted the line it stopped at.
+  Neither is repeated any more.
+- A reload that removes the last token says so with a warning instead of only the usual
+  "no auth" in the startup line.
+- A collection that failed with an error rather than an exception, such as a server API that
+  is no longer there or an entity CraftBukkit cannot map, was not counted in
+  `mc_collection_failures_total`, and in the world scan it failed again on every tick. Both are
+  now handled like any other failed collection.
+- A world unloaded while a scan was in progress was still published with that scan's results.
+- `mc_tps` was documented as capped at 20. Paper does not cap it: it can read slightly above
+  20 and it follows `/tick rate`. The help text, wiki and dashboards say so now; the values are
+  unchanged.
+- `mc_tps` is absent rather than 0 until the server has been asked for it, and
+  `mc_entity_collection_duration_seconds` is absent rather than a permanent 0 where no world
+  scan runs, which is on Folia and when `per-world` and `entity-types.enabled` are both off.
+- A request far over the size limits, or one with a body, is read to a bounded length before
+  the connection closes, so the client receives the 414, 431 or 405 instead of a connection
+  reset on systems that discard a response when the reset arrives.
+- On Folia, two reloads entered at the same moment could leave the older file's settings
+  active; the global region no longer waits for a reload that is opening a socket; and
+  `/tickscope status` reports whether the server has the regional TPS and tick-time APIs
+  instead of inferring it from whether anyone is online.
+- `collection-interval-ticks` above 72,000 and `entity-types.interval-ticks` above 1,728,000
+  are lowered to those limits with a warning. A very large value stopped collection without a
+  word.
+- A bind failure names the address and port it was for.
+
+Changes:
+
+- Minecraft 26.4 is added to the compatibility listings. The plugin has been run on Paper
+  26.3 (build 273), Folia 26.3 (build 30) and Paper 26.4 (alpha build 60), and CI compiles and
+  tests against the Paper 26.3 and 26.4 APIs. Paper 26.4 is still in alpha, so use a stable
+  Paper release for production servers.
+- Release tooling: a retried release no longer deletes and re-uploads GitHub assets it has
+  just verified, the tagged source is checked out by its full tag reference, pre-release tags
+  no longer take the "newest release" standing, and the weekly link check gives a server error
+  a second look and closes its own report once every link resolves again.
+
 ## 2.1.0
 
 Fixes:

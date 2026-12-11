@@ -20,7 +20,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "Caps at 20, so it cannot show headroom. MSPT is the honest number.",
+      "description": "Paper's own rolling average. The server does not tick faster than its target rate, so this cannot show headroom. MSPT is the honest number.",
       "fieldConfig": {
         "defaults": {
           "custom": {
@@ -80,7 +80,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "Folia and Canvas only. Folia has no single server tick, so the panels above stay empty there and these take their place; on Paper it is the other way round. Sampled at the locations of online players, so it is empty with nobody online.",
+      "description": "Folia and Canvas only. Folia has no single server tick, so the server-wide tick panels stay empty there and these take their place; on Paper it is the other way round. Sampled at the locations of online players, so it is empty with nobody online.",
       "fieldConfig": {
         "defaults": {
           "custom": {
@@ -147,7 +147,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "Max is the 8G Xmx from compose.",
+      "description": "Max is the JVM's heap limit (-Xmx).",
       "fieldConfig": {
         "defaults": {
           "custom": {
@@ -289,7 +289,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "Time spent collecting TickScope snapshots. Main and entity scans run on separate cadences.",
+      "description": "Seconds since each enabled collection stage last succeeded. A stage that stops updating means the other panels are showing old data.",
       "fieldConfig": {
         "defaults": {
           "custom": {
