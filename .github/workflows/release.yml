@@ -11,6 +11,8 @@ on:
         required: true
         type: string
 
+# The workflow token only ever reads. The GitHub release is written with RELEASE_TOKEN, in
+# the publish job, for the reason given there.
 permissions:
   contents: read
 
@@ -21,24 +23,28 @@ concurrency:
   group: modrinth-publish
   cancel-in-progress: false
 
-jobs:
-  release:
-    runs-on: ubuntu-latest
-    env:
-      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
-      GH_REPO: ${{ github.repository }}
-    steps:
-      # Two checkouts on purpose. Release tooling and release notes always come from the
-      # release branch, so a tag cut before a script existed can still be republished;
-      # the jar is always built from the tagged source. Tags older than v1.4.0 are the
-      # exception: their POM pins no archive timestamp, and the build step refuses them.
-      - name: Check out release tooling
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: main
-          fetch-depth: 0
-          path: tooling
+env:
+  RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
 
+# Two jobs and two checkouts on purpose.
+#
+# The jar is always built from the tagged source, and that happens in a job that holds no
+# publishing secret: Maven runs the project's tests and every build plugin there, and code
+# that runs in a job can reach whatever a later step of the same job is given. Release
+# tooling, release notes and page content always come from the release branch, so a tag cut
+# before a script existed can still be republished; that is the publish job, which holds the
+# secrets and runs nothing from the tag. Tags older than v1.4.0 are the exception: their POM
+# pins no archive timestamp, and the build step refuses them.
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      commit: ${{ steps.version.outputs.commit }}
+      sha256: ${{ steps.checksum.outputs.sha256 }}
+    steps:
       - name: Check out tagged source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -47,12 +53,16 @@ jobs:
           ref: refs/tags/${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
           fetch-depth: 0
           path: source
+          # The token is not left in the checkout for Maven to find. The fetch in the next
+          # step is anonymous as a result, which a public repository allows.
+          persist-credentials: false
 
+      # No dependency cache, unlike build.yml: a cache is state that other runs write, and
+      # the jar published from here should depend on the tag and nothing else.
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           java-version: "17"
           distribution: temurin
-          cache: maven
 
       - name: Validate release tag
         id: version
@@ -99,15 +109,81 @@ jobs:
           echo "Reproducible build timestamp: $stamp (commit $RELEASE_COMMIT)"
           mvn -B clean verify
 
-      - name: Prepare release files and notes
+      - name: Checksum the jar
+        id: checksum
+        working-directory: source/target
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           artifact_name="TickScope-$VERSION.jar"
-          artifact="source/target/$artifact_name"
-          test -f "$artifact"
-          (cd source/target && sha256sum "$artifact_name") > "$artifact.sha256"
+          test -f "$artifact_name"
+          sha256sum "$artifact_name" > "$artifact_name.sha256"
+          cat "$artifact_name.sha256"
+          echo "sha256=$(cut -d' ' -f1 "$artifact_name.sha256")" >> "$GITHUB_OUTPUT"
 
+      - name: Hand the jar to the publish job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-jar
+          path: |
+            source/target/TickScope-${{ steps.version.outputs.version }}.jar
+            source/target/TickScope-${{ steps.version.outputs.version }}.jar.sha256
+          if-no-files-found: error
+
+  # The only job that is given RELEASE_TOKEN, MODRINTH_TOKEN and HANGAR_API_TOKEN. It builds
+  # nothing: the jar arrives as an artifact, and every script it runs comes from main.
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.build.outputs.version }}
+      ARTIFACT: dist/TickScope-${{ needs.build.outputs.version }}.jar
+    steps:
+      - name: Check out release tooling
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          path: tooling
+          persist-credentials: false
+
+      - name: Fetch the jar built from the tag
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-jar
+          path: dist
+
+      - name: Verify the handoff
+        env:
+          BUILT_SHA256: ${{ needs.build.outputs.sha256 }}
+          BUILT_COMMIT: ${{ needs.build.outputs.commit }}
+        run: |
+          test -f "$ARTIFACT"
+          test -f "$ARTIFACT.sha256"
+          (cd dist && sha256sum --check --strict "TickScope-$VERSION.jar.sha256")
+          # The digest also travels as a job output, apart from the artifact, so a jar that
+          # is not the one the build job checksummed stops here and not on a download page.
+          received=$(sha256sum "$ARTIFACT" | cut -d' ' -f1)
+          if [[ -z "$BUILT_SHA256" || "$received" != "$BUILT_SHA256" ]]; then
+            echo "::error::The downloaded jar is not the one the build job produced." >&2
+            echo "  built:    ${BUILT_SHA256:-<none>}" >&2
+            echo "  received: $received" >&2
+            exit 1
+          fi
+          # Everything below names the release by its tag, so the tag has to still be where
+          # it was when the jar was built.
+          tagged=$(git -C tooling rev-parse --verify "refs/tags/$RELEASE_TAG^{commit}")
+          if [[ "$tagged" != "$BUILT_COMMIT" ]]; then
+            echo "::error::$RELEASE_TAG now points at $tagged, but the jar was built from $BUILT_COMMIT; refusing to publish" >&2
+            exit 1
+          fi
+          echo "Publishing $ARTIFACT ($received), built from $BUILT_COMMIT"
+
+      - name: Prepare release notes
+        run: |
           # The predecessor comes from the tag's own ancestry, not from publication order,
           # so a maintenance release cut after a newer major still compares against the
           # version it actually follows.
@@ -141,13 +217,28 @@ jobs:
             exit 1
           fi
 
+      # RELEASE_TOKEN and not the workflow token, for one reason: a release created with
+      # GITHUB_TOKEN is attributed to github-actions[bot], and this project publishes its
+      # releases under the maintainer's account. Nothing else depends on it. No workflow is
+      # triggered by a release, and nothing here pushes to a protected branch, so if that
+      # attribution is ever given up, `GH_TOKEN: ${{ github.token }}` with
+      # `contents: write` on this job publishes the same release.
+      #
+      # The token needs one permission and no more: read and write access to the contents
+      # of this repository, which is what creating a release, uploading its assets and
+      # editing its notes are filed under. As a fine-grained personal access token that is
+      # repository access "Only select repositories" with gzimbric/TickScope, and
+      # repository permission "Contents: Read and write"; "Metadata: Read-only" is added
+      # automatically, and no account permission is needed. A classic token can only say
+      # this as the public_repo scope, which is write access to every public repository of
+      # the account, so the fine-grained form is the one to use. Fine-grained tokens
+      # expire: an HTTP 401 from this step means the secret needs a new token.
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
-          VERSION: ${{ steps.version.outputs.version }}
           NEWEST: ${{ steps.standing.outputs.newest }}
         run: |
-          artifact="source/target/TickScope-$VERSION.jar"
+          artifact=$ARTIFACT
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             asset_names=$(gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name')
             if grep -Fxq "TickScope-$VERSION.jar" <<<"$asset_names"; then
@@ -192,16 +283,14 @@ jobs:
           MODRINTH_TOKEN: ${{ secrets.MODRINTH_TOKEN }}
           MODRINTH_FEATURE: ${{ steps.standing.outputs.newest }}
           REPO_ROOT: tooling
-          VERSION: ${{ steps.version.outputs.version }}
         run: |
           bash tooling/.github/scripts/publish-modrinth.sh "$VERSION" \
-            "source/target/TickScope-$VERSION.jar" "$RUNNER_TEMP/release-notes.md"
+            "$ARTIFACT" "$RUNNER_TEMP/release-notes.md"
 
       - name: Publish Hangar release
         env:
           HANGAR_API_TOKEN: ${{ secrets.HANGAR_API_TOKEN }}
           REPO_ROOT: tooling
-          VERSION: ${{ steps.version.outputs.version }}
         run: |
           bash tooling/.github/scripts/publish-hangar.sh "$VERSION" \
-            "source/target/TickScope-$VERSION.jar" "$RUNNER_TEMP/release-notes.md"
+            "$ARTIFACT" "$RUNNER_TEMP/release-notes.md"
