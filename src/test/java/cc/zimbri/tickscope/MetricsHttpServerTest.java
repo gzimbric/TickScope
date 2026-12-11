@@ -201,7 +201,7 @@ class MetricsHttpServerTest {
         server.close();
 
         // Rebinding immediately proves the listener is really gone, which is what a reload
-        // that changes only the token depends on.
+        // that changes the path or the connection cap depends on.
         MetricsHttpServer replacement = new MetricsHttpServer("127.0.0.1", port, "/metrics", List.of(),
                 () -> PAYLOAD.getBytes(StandardCharsets.UTF_8), reported::add, stats,
                 MetricsHttpServer.Options.withConnectionsPerAddress(2));
@@ -290,6 +290,37 @@ class MetricsHttpServerTest {
         assertEquals(401, request("POST /metrics HTTP/1.1", null).status);
         assertEquals(404, request("GET /elsewhere HTTP/1.1", "Bearer s3cret").status);
         assertEquals(405, request("POST /metrics HTTP/1.1", "Bearer s3cret").status);
+    }
+
+    @Test
+    void restartingOnTheSamePortNeverFindsTheOldListenerStillBound() throws IOException {
+        // A reload that changes the path or the connection cap closes the listener and binds
+        // the same port again at once. The old accept thread must have let go by then.
+        int port = server.port();
+        for (int restart = 0; restart < 300; restart++) {
+            server.close();
+            server = new MetricsHttpServer("127.0.0.1", port, "/metrics", List.of(),
+                    () -> PAYLOAD.getBytes(StandardCharsets.UTF_8), reported::add, stats,
+                    MetricsHttpServer.Options.withConnectionsPerAddress(2));
+            server.start();
+        }
+        assertEquals(200, request("GET /metrics HTTP/1.1", null).status);
+    }
+
+    @Test
+    void aRequestFarOverTheLimitStillHearsWhyItWasRefused() throws IOException {
+        // Far more than the server buffers, all of it written before the client reads. Closing
+        // on the unread remainder would reset the connection and lose the status.
+        String longTarget = "/metrics?" + "x".repeat(48_000);
+        assertEquals(414, raw("GET " + longTarget + " HTTP/1.1\r\nHost: x\r\n\r\n").status);
+        assertEquals(431, raw("GET /metrics HTTP/1.1\r\nCookie: " + "y".repeat(48_000) + "\r\n\r\n").status);
+
+        Response post = raw("POST /metrics HTTP/1.1\r\nHost: x\r\nContent-Length: 48000\r\n\r\n"
+                + "b".repeat(48_000));
+        assertEquals(405, post.status);
+
+        // The slot is given back before the remainder is discarded.
+        assertEquals(200, request("GET /metrics HTTP/1.1", null).status);
     }
 
     @Test

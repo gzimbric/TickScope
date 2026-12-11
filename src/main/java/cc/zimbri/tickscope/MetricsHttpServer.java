@@ -42,7 +42,7 @@ import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
@@ -70,7 +70,11 @@ final class MetricsHttpServer implements AutoCloseable {
     static final String CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8";
     private static final String BEARER = "Bearer ";
 
-    /** A scrape that has not finished sending its request by now is not a scrape. */
+    /**
+     * The longest a connection may stay silent while its request is being read. It is an idle
+     * limit, restarted by every byte; the exchange deadline below is what bounds the whole
+     * request.
+     */
     private static final int READ_TIMEOUT_MS = 3_000;
     /** Enforced even when a worker is blocked writing to a client that never reads. */
     private static final long EXCHANGE_DEADLINE_MS = 15_000L;
@@ -96,6 +100,16 @@ final class MetricsHttpServer implements AutoCloseable {
     static final int MAX_HELD_CONNECTIONS = WORKER_THREADS + QUEUE_DEPTH;
     /** A renderer that keeps failing is reported once a minute, not once per scrape. */
     private static final long FAILURE_REPORT_INTERVAL_NANOS = 60_000_000_000L;
+    /*
+     * How much of a refused request is read and thrown away before the socket is closed.
+     * Closing with unread bytes makes the kernel send a reset, and a client still writing its
+     * oversized request then reports the reset instead of the status that explains it.
+     */
+    private static final int DRAIN_MAX_BYTES = 64 * 1024;
+    private static final int DRAIN_IDLE_MS = 200;
+    private static final long DRAIN_DEADLINE_NANOS = 1_000_000_000L;
+    /** How long close() waits for the accept thread to let go of the listening socket. */
+    private static final long ACCEPTOR_JOIN_MS = 1_000L;
 
     /** Tunables that are constants in production and shortened by tests. */
     record Options(int maxConnectionsPerAddress, int readTimeoutMs, long exchangeDeadlineMs) {
@@ -120,7 +134,9 @@ final class MetricsHttpServer implements AutoCloseable {
     private volatile List<byte[]> tokens;
     /** Every accepted socket with the watchdog task that will close it, queued or served. */
     private final Map<Socket, ScheduledFuture<?>> connections = new HashMap<>();
-    private final AtomicReference<Long> lastFailureReport = new AtomicReference<>();
+    /** nanoTime of the last report, or NEVER_REPORTED. */
+    private final AtomicLong lastFailureReport = new AtomicLong(NEVER_REPORTED);
+    private static final long NEVER_REPORTED = Long.MIN_VALUE;
 
     /** Thrown while reading a request whose line is longer than the server will buffer. */
     private static final class RequestTooLarge extends RuntimeException {
@@ -197,6 +213,16 @@ final class MetricsHttpServer implements AutoCloseable {
         }
         workers.shutdownNow();
         deadlines.shutdownNow();
+        // The listening socket is only really released once the accept thread has left
+        // accept(). A reload that keeps the port binds it again straight away, and must not
+        // find the old listener still holding it.
+        if (Thread.currentThread() != acceptor) {
+            try {
+                acceptor.join(ACCEPTOR_JOIN_MS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
     }
 
     /** Convenience for one configured token, or none when it is empty. */
@@ -275,11 +301,17 @@ final class MetricsHttpServer implements AutoCloseable {
                 workers.execute(() -> serve(connection));
             } catch (RejectedExecutionException saturated) {
                 // Workers and queue are all held. Dropping the connection keeps the bound on
-                // how much work stalled clients can force the server to hold open.
-                stats.rejectedSaturated();
+                // how much work stalled clients can force the server to hold open. A pool that
+                // refuses because the server is closing is not saturation.
+                if (running) stats.rejectedSaturated();
                 release(connection);
             } catch (IOException | RuntimeException e) {
                 release(connection);
+            } catch (Error e) {
+                // A worker thread that cannot be started arrives as an OutOfMemoryError. The
+                // accept thread must outlive it, or the port stays bound with nothing serving.
+                release(connection);
+                sleepQuietly();
             }
         }
     }
@@ -299,6 +331,8 @@ final class MetricsHttpServer implements AutoCloseable {
     }
 
     private void serve(Socket connection) {
+        // Set when the response goes out with part of the request still unread.
+        boolean unread = false;
         try {
             InputStream in = new BufferedInputStream(connection.getInputStream(), 4096);
             String requestLine = readLine(in, 414, "URI Too Long");
@@ -323,6 +357,7 @@ final class MetricsHttpServer implements AutoCloseable {
             while ((line = readLine(in, 431, "Request Header Fields Too Large")) != null
                     && !line.isEmpty()) {
                 if (++seen > MAX_HEADER_LINES) {
+                    unread = true;
                     respond(connection, 431, "Request Header Fields Too Large", null, null, 0);
                     return;
                 }
@@ -331,8 +366,11 @@ final class MetricsHttpServer implements AutoCloseable {
                     authorization = line.substring(colon + 1).trim();
                 }
             }
+            // Anything but GET and HEAD may carry a body, which is never read.
+            unread = !parts[0].equals("GET") && !parts[0].equals("HEAD");
             handle(connection, parts[0], parts[1], authorization);
         } catch (RequestTooLarge e) {
+            unread = true;
             // The limit is deliberate, so say so instead of closing in silence.
             try {
                 respond(connection, e.status, e.reason, null, null, 0);
@@ -342,7 +380,42 @@ final class MetricsHttpServer implements AutoCloseable {
         } catch (IOException | RuntimeException e) {
             // Timed out, disconnected, or malformed. There is no one left to tell.
         } finally {
+            if (unread) {
+                forget(connection);
+                drain(connection);
+            }
             release(connection);
+        }
+    }
+
+    /**
+     * Stops counting the connection and cancels its watchdog, leaving the socket open. Used
+     * before a drain, which is bounded on its own and must not hold the client's slot.
+     */
+    private void forget(Socket connection) {
+        ScheduledFuture<?> deadline;
+        synchronized (connections) {
+            deadline = connections.remove(connection);
+        }
+        if (deadline != null) deadline.cancel(false);
+    }
+
+    /** Ends the response and discards a bounded amount of what the client is still sending. */
+    private static void drain(Socket connection) {
+        try {
+            connection.shutdownOutput();
+            connection.setSoTimeout(DRAIN_IDLE_MS);
+            InputStream in = connection.getInputStream();
+            byte[] sink = new byte[4096];
+            long deadline = System.nanoTime() + DRAIN_DEADLINE_NANOS;
+            int remaining = DRAIN_MAX_BYTES;
+            int read;
+            while (remaining > 0 && System.nanoTime() - deadline < 0
+                    && (read = in.read(sink, 0, Math.min(sink.length, remaining))) != -1) {
+                remaining -= read;
+            }
+        } catch (IOException | RuntimeException e) {
+            // The client has gone, or has nothing more to send. Either way it is time to close.
         }
     }
 
@@ -386,8 +459,8 @@ final class MetricsHttpServer implements AutoCloseable {
 
     private void report(Throwable failure) {
         long now = System.nanoTime();
-        Long last = lastFailureReport.get();
-        if (last != null && now - last < FAILURE_REPORT_INTERVAL_NANOS) return;
+        long last = lastFailureReport.get();
+        if (last != NEVER_REPORTED && now - last < FAILURE_REPORT_INTERVAL_NANOS) return;
         if (lastFailureReport.compareAndSet(last, now)) failures.accept(failure);
     }
 
@@ -416,9 +489,10 @@ final class MetricsHttpServer implements AutoCloseable {
     }
 
     /**
-     * Reads one CRLF-terminated line, refusing to buffer more than a request line should be.
-     * The status names which limit was hit, since a request line and a header line are
-     * refused with different codes.
+     * Reads one line, refusing to buffer more than a request line should be. CRLF is what
+     * HTTP asks for; a bare LF is accepted too, as RFC 9112 allows, and so is a last line the
+     * client ended by closing its side instead. The status names which limit was hit, since
+     * a request line and a header line are refused with different codes.
      */
     private static String readLine(InputStream in, int tooLongStatus, String tooLongReason)
             throws IOException {

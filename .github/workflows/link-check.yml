@@ -54,8 +54,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # shellcheck disable=SC2016
-          broken=$(tail -c 12000 /tmp/links.log)
+          # The log is missing when the failure came before the check ran, such as a wiki
+          # clone that timed out. That still deserves a report.
+          broken=$(tail -c 12000 /tmp/links.log 2>/dev/null \
+                     || echo "The check did not get as far as testing links; see the run log.")
           existing=$(gh issue list --repo "$GITHUB_REPOSITORY" \
                        --label link-rot --state open --limit 1 --json number --jq '.[0].number')
           # The Markdown fence is intentionally literal in the printf format.
@@ -71,3 +73,16 @@ jobs:
               --title "Broken links found by the weekly check" \
               --label link-rot --body "$body"
           fi
+
+      # The other half of reporting: a transient failure opens an issue, and nothing else
+      # would ever close it once the links resolve again.
+      - name: Close the report once every link resolves again
+        if: success() && github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for number in $(gh issue list --repo "$GITHUB_REPOSITORY" --label link-rot \
+                            --state open --json number --jq '.[].number'); do
+            gh issue close "$number" --repo "$GITHUB_REPOSITORY" \
+              --comment "Every link resolved in $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID."
+          done

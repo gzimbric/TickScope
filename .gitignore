@@ -2,3 +2,7 @@ target/
 __pycache__/
 # The wiki clone check-links.sh reads when run by hand.
 _wiki/
+# The same clone under GitHub's own name for it. Untracked, it would be added as an
+# embedded repository by a careless `git add -A`.
+TickScope.wiki/
+.DS_Store

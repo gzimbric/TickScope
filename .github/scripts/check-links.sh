@@ -36,7 +36,7 @@ URLS=()
 while IFS= read -r url; do
   [[ -n "$url" ]] && URLS+=("$url")
 done < <(
-  grep -rhoE --exclude-dir=.git 'https?://[^)"'"'"' <>]+' \
+  grep -rhoIE --exclude-dir=.git 'https?://[^)"'"'"' <>]+' \
        "${SEARCH_PATHS[@]}" 2>/dev/null \
   | sed -e 's/[].,;:)`]*$//' -e 's/\\$//' \
   | grep -v '\$' \
@@ -47,19 +47,43 @@ done < <(
 echo "Checking ${#URLS[@]} URLs"
 echo
 
-fail=0
-# Bash 3.2 treats an empty array as unset under `set -u`, hence the guarded expansion.
-for u in ${URLS[@]+"${URLS[@]}"}; do
+# The final status of one URL; 000 when no response arrived at all.
+status() {
+  local code
   # Retry: shields.io and GitHub occasionally rate-limit a burst of requests,
   # and a 429 is not a rotted link.
   code=$(curl -sSL -o /dev/null -w '%{http_code}' \
               --max-time 25 --retry 3 --retry-delay 5 --retry-all-errors \
-              -A 'TickScope-link-check' "$u" 2>/dev/null || echo 000)
+              -A 'TickScope-link-check' "$1" 2>/dev/null) || true
+  printf '%s' "${code:-000}"
+}
+
+fail=0
+UNSETTLED=()
+# Bash 3.2 treats an empty array as unset under `set -u`, hence the guarded expansion.
+for u in ${URLS[@]+"${URLS[@]}"}; do
+  code=$(status "$u")
   case "$code" in
     200|301|302|204) printf '  ok    %-4s %s\n' "$code" "$u" ;;
+    # The server did not answer, or answered that it could not right now. That says nothing
+    # about whether the link has rotted, so it gets a second look once the rest are done.
+    000|429|5??)     printf '  later  %-4s %s\n' "$code" "$u"; UNSETTLED+=("$u") ;;
     *)               printf '  BROKEN %-4s %s\n' "$code" "$u"; fail=1 ;;
   esac
 done
+
+if (( ${#UNSETTLED[@]} )); then
+  echo
+  echo "Rechecking ${#UNSETTLED[@]} URLs that did not give a definite answer"
+  sleep "${RECHECK_DELAY:-60}"
+  for u in "${UNSETTLED[@]}"; do
+    code=$(status "$u")
+    case "$code" in
+      200|301|302|204) printf '  ok    %-4s %s\n' "$code" "$u" ;;
+      *)               printf '  BROKEN %-4s %s\n' "$code" "$u"; fail=1 ;;
+    esac
+  done
+fi
 
 echo
 if [ "$fail" -ne 0 ]; then
@@ -68,5 +92,10 @@ else
   echo "All links resolve."
 fi
 
-python3 .github/scripts/check-markdown-links.py README.md SECURITY.md CHANGELOG.md docs "$WIKI_DIR" || fail=1
+MARKDOWN_PATHS=(README.md SECURITY.md CHANGELOG.md docs)
+# The wiki clone is optional when this is run by hand; the checker refuses a path that is not there.
+if [[ -d "$WIKI_DIR" ]]; then
+  MARKDOWN_PATHS+=("$WIKI_DIR")
+fi
+python3 .github/scripts/check-markdown-links.py "${MARKDOWN_PATHS[@]}" || fail=1
 exit "$fail"

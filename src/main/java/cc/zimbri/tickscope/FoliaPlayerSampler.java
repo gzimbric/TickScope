@@ -13,7 +13,6 @@ import org.bukkit.Location;
 import org.bukkit.Server;
 import org.bukkit.entity.Player;
 
-import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -41,6 +40,16 @@ final class FoliaPlayerSampler {
         this.scheduler = scheduler;
         this.getRegionTps = findRegionMethod("getRegionTPS");
         this.getRegionMspt = findRegionMethod("getRegionAverageTickTimes");
+    }
+
+    /** Whether this server has the regional TPS API at all, whoever is online. */
+    boolean regionTpsAvailable() {
+        return getRegionTps != null;
+    }
+
+    /** Whether this server has the regional tick-duration API, which today only some forks do. */
+    boolean regionTickDurationsAvailable() {
+        return getRegionMspt != null;
     }
 
     synchronized void sample(Collection<? extends Player> currentPlayers,

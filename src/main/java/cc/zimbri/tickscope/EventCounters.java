@@ -31,6 +31,7 @@ import org.bukkit.event.world.ChunkLoadEvent;
 import org.bukkit.event.world.ChunkUnloadEvent;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -150,12 +151,36 @@ final class EventCounters implements Listener {
     List<Snapshot.WorldChunkEvents> chunkEvents(Predicate<String> included) {
         List<Snapshot.WorldChunkEvents> out = new ArrayList<>();
         worlds.forEach((world, c) -> {
-            if (included.test(world)) {
-                out.add(new Snapshot.WorldChunkEvents(world, c.loads.sum(), c.unloads.sum(),
-                        c.generated.sum()));
-            }
+            if (included.test(world)) out.add(reading(world, c));
         });
         out.sort((a, b) -> a.world().compareTo(b.world()));
         return out;
+    }
+
+    /**
+     * The counters of the worlds that are loaded right now, and only those.
+     *
+     * <p>A world that has not fired a chunk event yet is published at zero, so its series exist
+     * from the first scrape and {@code increase()} sees the first event. A world that has been
+     * unloaded is forgotten: a server that creates a uniquely named world per match would
+     * otherwise gain three series per match for the life of the process. Its counters start
+     * again from zero if the name comes back, which {@code rate()} treats as a counter reset.
+     *
+     * @param loaded every loaded world, excluded ones included, so that excluding a world and
+     *               including it again never resets its series
+     */
+    List<Snapshot.WorldChunkEvents> chunkEvents(Collection<String> loaded, Predicate<String> included) {
+        worlds.keySet().retainAll(loaded);
+        List<Snapshot.WorldChunkEvents> out = new ArrayList<>();
+        for (String world : loaded) {
+            WorldCounters c = worlds.computeIfAbsent(world, ignored -> new WorldCounters());
+            if (included.test(world)) out.add(reading(world, c));
+        }
+        out.sort((a, b) -> a.world().compareTo(b.world()));
+        return out;
+    }
+
+    private static Snapshot.WorldChunkEvents reading(String world, WorldCounters c) {
+        return new Snapshot.WorldChunkEvents(world, c.loads.sum(), c.unloads.sum(), c.generated.sum());
     }
 }

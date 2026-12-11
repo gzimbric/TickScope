@@ -26,8 +26,9 @@ Install TickScope on Paper or a compatible server. The project supports Paper/Pu
 and Folia-compatible servers, including Canvas on supported modern releases. The plugin targets
 Java 17; use the Java version required by your Minecraft server, which may be newer.
 
-Minecraft 26.3 is listed for compatibility and checked against Paper's stable 26.3 API.
-Runtime compatibility on 26.3 has not been smoke-tested by the maintainer.
+Minecraft 26.3 and 26.4 are listed for compatibility and checked against Paper's 26.3 and
+26.4 APIs. The plugin has been run on Paper 26.3, Folia 26.3 and Paper's 26.4 builds; Paper
+26.4 is still in alpha, so use a stable Paper release for production servers.
 
 Spigot, Bukkit-only servers, Velocity, and BungeeCord are not supported. In a proxy network,
 install the plugin on each backend and configure a unique `server-id` for each one.
@@ -69,12 +70,12 @@ separately; they are not bundled into the plugin.
 ## Documentation and support
 
 - [Installation and configuration](https://github.com/gzimbric/TickScope/wiki)
-- [Collection health, filters, and alerts](https://github.com/gzimbric/TickScope/blob/v2.1.0/docs/monitoring.md)
-- [Grafana dashboard](https://raw.githubusercontent.com/gzimbric/TickScope/v2.1.0/assets/grafana/tickscope-dashboard.json)
-- [Per-server dashboard](https://raw.githubusercontent.com/gzimbric/TickScope/v2.1.0/assets/grafana/tickscope-per-server-dashboard.json)
-- [Prometheus alert rules](https://raw.githubusercontent.com/gzimbric/TickScope/v2.1.0/assets/prometheus/tickscope-alerts.yml)
+- [Collection health, filters, and alerts](https://github.com/gzimbric/TickScope/blob/v2.1.1/docs/monitoring.md)
+- [Grafana dashboard](https://raw.githubusercontent.com/gzimbric/TickScope/v2.1.1/assets/grafana/tickscope-dashboard.json)
+- [Per-server dashboard](https://raw.githubusercontent.com/gzimbric/TickScope/v2.1.1/assets/grafana/tickscope-per-server-dashboard.json)
+- [Prometheus alert rules](https://raw.githubusercontent.com/gzimbric/TickScope/v2.1.1/assets/prometheus/tickscope-alerts.yml)
 - [Source code](https://github.com/gzimbric/TickScope)
 - [Report a bug](https://github.com/gzimbric/TickScope/issues)
-- [Release notes](https://github.com/gzimbric/TickScope/releases/tag/v2.1.0)
+- [Release notes](https://github.com/gzimbric/TickScope/releases/tag/v2.1.1)
 
 Free and open source under GPL-3.0-or-later. Maintained by Gabe Zimbric.

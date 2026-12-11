@@ -25,7 +25,7 @@ body:
     attributes:
       label: What would you like it to do?
       description: If you are proposing a metric, a suggested name and labels helps.
-      placeholder: 'A gauge like mc_world_chunk_loads_total{world} would separate the two.'
+      placeholder: 'A counter like mc_world_chunk_loads_total{world} would separate the two.'
     validations:
       required: true
 

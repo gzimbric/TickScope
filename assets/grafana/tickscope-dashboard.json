@@ -504,7 +504,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "Caps at 20, so it cannot show headroom. MSPT is the honest number.",
+      "description": "Paper's own rolling average. The server does not tick faster than its target rate, so this cannot show headroom. MSPT is the honest number.",
       "fieldConfig": {
         "defaults": {
           "custom": {
@@ -666,7 +666,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "Ticks completed per second from the histogram count. Unlike mc_tps it is not capped at 20 or smoothed, and it drops to zero while Paper pauses an empty server.",
+      "description": "Ticks completed per second from the histogram count. Unlike mc_tps it is not a rolling average, and it drops to zero while Paper pauses an empty server.",
       "fieldConfig": {
         "defaults": {
           "custom": {
@@ -840,7 +840,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "Folia and Canvas only. Folia has no single server tick, so the panels above stay empty there and these take their place; on Paper it is the other way round. Sampled at the locations of online players, so it is empty with nobody online.",
+      "description": "Folia and Canvas only. Folia has no single server tick, so the server-wide tick panels stay empty there and these take their place; on Paper it is the other way round. Sampled at the locations of online players, so it is empty with nobody online.",
       "fieldConfig": {
         "defaults": {
           "custom": {
@@ -907,7 +907,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "Folia and Canvas only. Folia has no single server tick, so the panels above stay empty there and these take their place; on Paper it is the other way round. Regional MSPT needs a server that exposes per-region tick times, which today means Canvas; pure Folia reports regional TPS only.",
+      "description": "Folia and Canvas only. Folia has no single server tick, so the server-wide tick panels stay empty there and these take their place; on Paper it is the other way round. Regional MSPT needs a server that exposes per-region tick times, as Canvas does; Folia itself reports regional TPS only.",
       "fieldConfig": {
         "defaults": {
           "custom": {
@@ -1007,7 +1007,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "Max is the 8G Xmx from compose.",
+      "description": "Max is the JVM's heap limit (-Xmx).",
       "fieldConfig": {
         "defaults": {
           "custom": {
@@ -1353,7 +1353,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "Thread budget matters more than count -- 12 threads on 8 cores once cost 1.3 TPS.",
+      "description": "Live, daemon and peak thread counts. A count that keeps climbing usually means something is leaking threads.",
       "fieldConfig": {
         "defaults": {
           "custom": {
@@ -1448,7 +1448,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "Per-world, from Paper's O(1) counters. A rising floor here lifts MSPT with it.",
+      "description": "Per-world totals from the world scan, which runs on its own slower cadence. A rising floor here lifts MSPT with it.",
       "fieldConfig": {
         "defaults": {
           "custom": {
@@ -1628,7 +1628,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "Sampled on a slower cadence -- the only reading that walks the entity list. Empty when no chunks are loaded.",
+      "description": "From the same slower world scan as the per-world totals. Empty when no chunks are loaded.",
       "fieldConfig": {
         "defaults": {
           "custom": {
@@ -2227,7 +2227,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "Time spent collecting TickScope snapshots. Main and entity scans run on separate cadences.",
+      "description": "Seconds since each enabled collection stage last succeeded. A stage that stops updating means the other panels are showing old data.",
       "fieldConfig": {
         "defaults": {
           "custom": {
@@ -2287,7 +2287,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "Time spent collecting TickScope snapshots. Main and entity scans run on separate cadences.",
+      "description": "Failed collections per stage. Any value above zero is worth a look at the server log.",
       "fieldConfig": {
         "defaults": {
           "custom": {

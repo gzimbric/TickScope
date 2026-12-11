@@ -1,0 +1,5 @@
+# Resources are copied into the jar byte for byte, and the published checksum is of that jar.
+# A checkout that converted line endings would build a different one.
+* text=auto eol=lf
+*.png binary
+*.jar binary

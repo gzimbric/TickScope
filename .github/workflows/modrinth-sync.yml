@@ -26,6 +26,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          # Always main, whichever branch the run was started from: the page is published
+          # from this checkout's README, changelog and scripts.
+          ref: main
           fetch-depth: 0
 
       - name: Build release notes
@@ -48,7 +51,8 @@ jobs:
         run: |
           # Only the highest semantic version carries the featured flag, so back-syncing an
           # older version must leave it alone.
-          newest=$(git tag --sort=-v:refname | head -1)
+          newest=$(git tag --list 'v*' --sort=-v:refname \
+                     | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -1)
           if [[ "$newest" == "v$VERSION" ]]; then
             export MODRINTH_FEATURE=true
           else

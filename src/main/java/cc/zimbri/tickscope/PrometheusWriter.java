@@ -129,9 +129,9 @@ final class PrometheusWriter {
 
         gauge(b, "mc_collection_duration_seconds",
                 "Time the last main-thread collection took", srv, s.collectionSeconds());
-        gauge(b, "mc_entity_collection_duration_seconds",
-                "Time the last entity-by-type collection took", srv,
-                s.entityCollectionSeconds());
+        optionalGauge(b, "mc_entity_collection_duration_seconds",
+                "Time the last world scan took (entity and tile-entity totals and the entity-type breakdown); absent where no scan runs",
+                srv, s.entityCollectionSeconds());
     }
 
     // ---- tick timing ----------------------------------------------------------------------
@@ -157,12 +157,17 @@ final class PrometheusWriter {
         gauge(b, "mc_tick_samples", "Ticks in the current sample window", srv,
                 s.ticks().samples());
 
-        help(b, "mc_tps", "gauge", "Ticks per second, capped at 20");
+        // Absent until the server has been asked: a placeholder snapshot knows no TPS, and a
+        // zero here would read as a stalled server and satisfy a low-TPS alert.
         String[] windows = {"1m", "5m", "15m"};
         double[] tps = s.tps();
-        for (int i = 0; i < windows.length && i < tps.length; i++) {
-            b.append("mc_tps{server=\"").append(srv).append("\",window=\"")
-             .append(windows[i]).append("\"} ").append(num(tps[i])).append('\n');
+        if (tps.length > 0) {
+            help(b, "mc_tps", "gauge",
+                    "Ticks per second averaged over each window, as the server reports it; not capped, so it can read slightly above the target rate");
+            for (int i = 0; i < windows.length && i < tps.length; i++) {
+                b.append("mc_tps{server=\"").append(srv).append("\",window=\"")
+                 .append(windows[i]).append("\"} ").append(num(tps[i])).append('\n');
+            }
         }
 
         // Absent until the first tick has been observed, so a server that does not fire the
